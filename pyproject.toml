@@ -1,0 +1,36 @@
+[project]
+name = "blackboard-mcp"
+version = "0.1.0"
+description = "MCP server for Blackboard Learn: courses, deadlines, announcements and files, through your own student session."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+keywords = ["mcp", "blackboard", "claude", "students", "model-context-protocol"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Education",
+]
+dependencies = [
+    "mcp>=2,<3",
+    "httpx>=0.27",
+    "playwright>=1.45",
+]
+
+[project.urls]
+Homepage = "https://github.com/louisllm-beep/blackboard-mcp"
+Issues = "https://github.com/louisllm-beep/blackboard-mcp/issues"
+
+[project.scripts]
+bb-mcp = "bb.server:main"
+bb-login = "bb.blackboard:login"
+bb-watch = "bb.watcher:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["bb"]
