@@ -1,9 +1,11 @@
 """MCP server: the tools your AI assistant can call."""
+import functools
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from bb import depot
 from bb.blackboard import Blackboard, NotSubmittable, fmt_dt
@@ -28,7 +30,22 @@ def _safe_name(s: str) -> str:
     return re.sub(r"[/:\\]", "-", s).strip(" .") or "course"
 
 
-@mcp.tool()
+def tool(fn):
+    """MCP tool whose errors reach the client with their real text
+    (the SDK hides the message of anything that is not a ToolError)."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except Exception as e:
+            raise ToolError(f"{type(e).__name__}: {e}") from e
+    mcp.tool()(wrapper)
+    return wrapper
+
+
+@tool
 def list_courses(all_courses: bool = False) -> list[dict]:
     """Your Blackboard courses. By default only the current term's
     (terms with recent or upcoming deadlines). all_courses=True for everything."""
@@ -40,7 +57,7 @@ def list_courses(all_courses: bool = False) -> list[dict]:
     return [c for c in courses if c["term"] in terms] or courses
 
 
-@mcp.tool()
+@tool
 def get_deadlines(days: int = 30, include_past_days: int = 0) -> list[dict]:
     """Deadlines (assignments, exams) in the next `days` days, sorted by date,
     with whether each is submitted. Times are in this computer's local time."""
@@ -66,7 +83,7 @@ def get_deadlines(days: int = 30, include_past_days: int = 0) -> list[dict]:
     return out
 
 
-@mcp.tool()
+@tool
 def get_course_content(course_id: str, folder_id: str | None = None) -> list[dict]:
     """Content of a course (top level), or of a folder/module when folder_id is given.
     Items with has_children=True open by passing their id as folder_id."""
@@ -76,14 +93,14 @@ def get_course_content(course_id: str, folder_id: str | None = None) -> list[dic
             "title": c.get("title"),
             "type": c.get("contentHandler", {}).get("id"),
             "has_children": c.get("hasChildren", False),
-            "text": _text(c.get("body"), 500),
+            "text": _text(c.get("body"), 5000 if c["id"] == folder_id else 500),
             "url": c.get("contentHandler", {}).get("url"),
         }
         for c in bb().contents(course_id, folder_id)
     ]
 
 
-@mcp.tool()
+@tool
 def download_course_files(course_id: str, content_id: str, folder: str | None = None) -> dict:
     """Download the attachments of a course item into BB_DOWNLOAD_DIR/<course name>/
     (or BB_DOWNLOAD_DIR/<folder> if `folder` is given). Returns the local file paths,
@@ -91,16 +108,16 @@ def download_course_files(course_id: str, content_id: str, folder: str | None = 
     course = next((c for c in bb().courses() if c["id"] == course_id), None)
     name = _safe_name(folder or (course["name"].title() if course else course_id))
     dest = DOWNLOAD_DIR / name
-    return {
-        "folder": str(dest),
-        "files": [
-            str(bb().download_attachment(course_id, content_id, a, dest))
-            for a in bb().attachments(course_id, content_id)
-        ],
-    }
+    files = [
+        str(bb().download_attachment(course_id, content_id, a, dest))
+        for a in bb().attachments(course_id, content_id)
+    ]
+    if not files:
+        return {"folder": str(dest), "files": [], "note": "No downloadable attachments on this item."}
+    return {"folder": str(dest), "files": files}
 
 
-@mcp.tool()
+@tool
 def get_announcements(course_id: str | None = None, days: int = 14) -> list[dict]:
     """Announcements from the last `days` days, for one course or all current courses."""
     since = datetime.now(timezone.utc) - timedelta(days=days)
@@ -121,7 +138,7 @@ def get_announcements(course_id: str | None = None, days: int = 14) -> list[dict
 
 if SUBMIT_ENABLED:
 
-    @mcp.tool()
+    @tool
     def prepare_submission(course_id: str, column_id: str, ready: bool | None = None) -> dict:
         """Create (if needed) an assignment's submission folder and return its state.
         ready=True marks it READY (the watcher then submits it 2 h before the deadline),
@@ -135,7 +152,7 @@ if SUBMIT_ENABLED:
         return {"folder": str(folder), "files": [p.name for p in depot.files_to_submit(folder)],
                 "ready": depot.is_ready(folder)}
 
-    @mcp.tool()
+    @tool
     def submit_assignment(course_id: str, column_id: str, file_paths: list[str] | None = None,
                           comment: str = "", confirm: bool = False) -> dict:
         """Submit an assignment on Blackboard. IRREVERSIBLE: often only one attempt.

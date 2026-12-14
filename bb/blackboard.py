@@ -34,6 +34,12 @@ class NotSubmittable(Exception):
     pass
 
 
+class BlackboardError(RuntimeError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
 # ---------- Session ----------
 
 def _save_cookies(context) -> None:
@@ -68,17 +74,19 @@ def refresh_session() -> bool:
     """Try to renew the session without you (SSO "stay signed in")."""
     from playwright.sync_api import sync_playwright
 
-    try:
-        with _profile_lock(), sync_playwright() as p:
-            ctx = _open_profile(p, headless=True)
-            page = ctx.new_page()
-            page.goto(BASE)
-            page.wait_for_url("**/ultra/**", timeout=45_000)
-            _save_cookies(ctx)
-            ctx.close()
-        return True
-    except Exception:
-        return False
+    for _ in range(2):  # the first try can time out although the SSO went through: the second one succeeds
+        try:
+            with _profile_lock(), sync_playwright() as p:
+                ctx = _open_profile(p, headless=True)
+                page = ctx.new_page()
+                page.goto(BASE)
+                page.wait_for_url("**/ultra/**", timeout=45_000)
+                _save_cookies(ctx)
+                ctx.close()
+            return True
+        except Exception:
+            pass
+    return False
 
 
 class _profile_lock:
@@ -136,7 +144,7 @@ class Blackboard:
             if r.status_code in (401, 302):
                 raise SessionExpired("Blackboard session expired: run `bb-login`.")
         if r.status_code >= 400:
-            raise RuntimeError(f"{method} {path} → {r.status_code}: {r.text[:300]}")
+            raise BlackboardError(r.status_code, f"{method} {path} → {r.status_code}: {r.text[:300]}")
         return r
 
     def get(self, path: str, **params):
@@ -178,8 +186,8 @@ class Blackboard:
 
     def deadlines(self, since: datetime, until: datetime) -> list[dict]:
         items, start = [], since
-        while start < until:  # the API caps each request at 16 weeks
-            end = min(start + timedelta(weeks=16), until)
+        while start < until:  # the API caps each request at 16 weeks (wall-clock: 15 leaves room for a DST change)
+            end = min(start + timedelta(weeks=15), until)
             items += self.paginate(
                 "/v1/calendars/items",
                 type="GradebookColumn",
@@ -217,13 +225,23 @@ class Blackboard:
 
     def contents(self, course_id: str, parent_id: str | None = None) -> list[dict]:
         path = f"/v1/courses/{course_id}/contents" + (f"/{parent_id}/children" if parent_id else "")
-        return self.paginate(path)
+        try:
+            return self.paginate(path)
+        except BlackboardError as e:
+            if parent_id and e.status == 400:  # not a folder: the item itself
+                return [self.content(course_id, parent_id)]
+            raise
 
     def content(self, course_id: str, content_id: str) -> dict:
         return self.get(f"/v1/courses/{course_id}/contents/{content_id}")
 
     def attachments(self, course_id: str, content_id: str) -> list[dict]:
-        return self.paginate(f"/v1/courses/{course_id}/contents/{content_id}/attachments")
+        try:
+            return self.paginate(f"/v1/courses/{course_id}/contents/{content_id}/attachments")
+        except BlackboardError as e:
+            if e.status == 400:  # this kind of item (assignment, folder, link…) has no attachments
+                return []
+            raise
 
     def download_attachment(self, course_id: str, content_id: str, att: dict, dest_dir: Path) -> Path:
         dest_dir.mkdir(parents=True, exist_ok=True)
